@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+*.log
+*.pkl
+*.joblib
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# The bundled sample (samples/synthetic_demo.xlsx) is deliberately not
+# ignored, so it stays in version control as a clean synthetic example.

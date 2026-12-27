@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "behavioral-intrusion-detection-system"
+version = "1.0.0"
+description = "Purely defensive, local-only behavioural intrusion detection over typing-timing and cursor-movement features."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Karthik Polisetti" }]
+dependencies = [
+    "numpy",
+    "pandas",
+    "scikit-learn",
+    "matplotlib",
+    "openpyxl",
+]
+
+[project.optional-dependencies]
+live = ["pynput"]
+dev = ["pytest"]
+
+[project.scripts]
+bids = "bids.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["bids*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
