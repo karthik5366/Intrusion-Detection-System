@@ -1,4 +1,3 @@
-import pytest
 
 from bids.rules import AlertCooldown, evaluate_rules
 
