@@ -1,20 +1,22 @@
 """Unified Tkinter dashboard: live alerts + historical analysis.
 
 Threading model: worker threads never touch widgets. Demo workers put
-alerts and stats snapshots onto a ``queue.Queue``; the UI thread drains
-the queue with ``root.after`` and performs every widget update there.
-Live collectors only accumulate samples in their own threads; window
-snapshots are taken from the UI thread on a timer.
+alerts and stats snapshots onto a bounded ``queue.Queue``; the UI thread
+drains the queue with ``root.after`` and performs every widget update
+there. Live collectors only accumulate samples in their own threads;
+window snapshots are taken from the UI thread on a timer, and ESC posts
+a ``"stop_live"`` event back onto the queue so teardown happens cleanly
+on the UI thread.
 """
 
 from __future__ import annotations
 
 import queue
 import threading
+import tkinter as tk
 from datetime import timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-import tkinter as tk
 
 import matplotlib
 
@@ -29,6 +31,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from bids import synthetic
+from bids.config import BIDSConfig
 from bids.engine import Alert, BehavioralEngine
 from bids.logger import load_log, write_log
 
@@ -40,6 +43,9 @@ _TIME_FILTERS = {
     "Last 24h": timedelta(hours=24),
 }
 
+DEFAULT_MAX_QUEUE_SIZE = 256
+DEFAULT_MAX_TREE_ROWS = 500
+
 
 class BehavioralDashboard:
     """Live Alerts tab + Historical Analysis tab in one window."""
@@ -49,26 +55,34 @@ class BehavioralDashboard:
         root: tk.Tk,
         engine: BehavioralEngine | None = None,
         *,
+        config: BIDSConfig | None = None,
         history_path: str | Path | None = None,
         start_mode: str | None = None,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
+        max_tree_rows: int = DEFAULT_MAX_TREE_ROWS,
     ) -> None:
         self.root = root
+        self.config = config or BIDSConfig()
         self.root.title("Behavioral Intrusion Detection System")
-        self.root.geometry("1100x760")
+        self.root.geometry("1160x780")
 
         if engine is None:
-            engine = BehavioralEngine()
-            train = synthetic.generate_synthetic(n_human=120, n_bot=30, seed=42)
+            engine = BehavioralEngine(config=self.config)
+            # Fit initial baseline strictly on clean human windows (n_bot=0).
+            train = synthetic.generate_synthetic(n_human=120, n_bot=0, seed=42)
             engine.fit(train)
         self.engine = engine
 
-        self._queue: queue.Queue = queue.Queue()
+        self._queue: queue.Queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
+        self._dropped_events = 0
+        self._max_tree_rows = max(1, int(max_tree_rows))
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._collector = None
         self._live_after_id: str | None = None
+        self._drain_after_id: str | None = None
         self._history_df: pd.DataFrame | None = None
-        self._rng = np.random.default_rng(7)
+        self._demo_run_index = 0
 
         self._build_live_tab()
         self._build_history_tab()
@@ -83,13 +97,19 @@ class BehavioralDashboard:
         elif start_mode == "live":
             self.start_live()
 
+    @property
+    def dropped_events(self) -> int:
+        return self._dropped_events
+
+    def _enqueue(self, kind: str, payload) -> None:
+        try:
+            self._queue.put_nowait((kind, payload))
+        except queue.Full:
+            self._dropped_events += 1
+
     # -- Live Alerts tab ---------------------------------------------------------
     def _build_live_tab(self) -> None:
         self._notebook = ttk.Notebook(self.root)
-        # Notebook is packed after both tabs exist; create the frame now,
-        # pack in _build_history_tab via a shared helper. Simpler: pack here
-        # only when the history builder runs is fragile, so pack immediately
-        # and let the history tab add itself afterwards.
         self._live_frame = ttk.Frame(self._notebook, padding=10)
         self._notebook.add(self._live_frame, text="Live Alerts")
         self._notebook.pack(fill="both", expand=True)
@@ -98,22 +118,35 @@ class BehavioralDashboard:
         controls.pack(fill="x", pady=(0, 8))
         self._demo_btn = ttk.Button(controls, text="Start Demo", command=self.start_demo)
         self._demo_btn.pack(side="left", padx=(0, 6))
-        self._live_btn = ttk.Button(controls, text="Start Live (local, timing-only)", command=self.start_live)
+        self._live_btn = ttk.Button(
+            controls, text="Start Live (local, timing-only)", command=self.start_live
+        )
         self._live_btn.pack(side="left", padx=(0, 6))
         self._stop_btn = ttk.Button(controls, text="Stop", command=self.stop_feeds)
         self._stop_btn.pack(side="left", padx=(0, 6))
         ttk.Button(controls, text="Export Log", command=self._export_log).pack(side="left")
 
-        self._status_var = tk.StringVar(value="Idle. Start the synthetic demo or opt-in live timing-only monitoring.")
-        ttk.Label(self._live_frame, textvariable=self._status_var, wraplength=1020).pack(fill="x", pady=(0, 6))
+        self._status_var = tk.StringVar(
+            value="Idle. Start the synthetic demo or opt-in live timing-only monitoring."
+        )
+        ttk.Label(self._live_frame, textvariable=self._status_var, wraplength=1080).pack(
+            fill="x", pady=(0, 6)
+        )
 
         self._stats_var = tk.StringVar(value="")
         ttk.Label(self._live_frame, textvariable=self._stats_var).pack(fill="x", pady=(0, 8))
         self._refresh_stats()
 
-        columns = ("timestamp", "severity", "type", "source", "reason")
+        columns = ("timestamp", "severity", "risk", "type", "source", "reason")
         self._tree = ttk.Treeview(self._live_frame, columns=columns, show="headings", height=22)
-        widths = {"timestamp": 170, "severity": 90, "type": 190, "source": 90, "reason": 480}
+        widths = {
+            "timestamp": 160,
+            "severity": 80,
+            "risk": 70,
+            "type": 180,
+            "source": 80,
+            "reason": 520,
+        }
         for col in columns:
             self._tree.heading(col, text=col.replace("_", " ").title())
             self._tree.column(col, width=widths[col], anchor="w")
@@ -138,12 +171,18 @@ class BehavioralDashboard:
         ttk.Label(top, text="Time filter:").pack(side="left", padx=(0, 6))
         self._filter_var = tk.StringVar(value="All")
         filter_combo = ttk.Combobox(
-            top, textvariable=self._filter_var, values=list(_TIME_FILTERS), state="readonly", width=12
+            top,
+            textvariable=self._filter_var,
+            values=list(_TIME_FILTERS),
+            state="readonly",
+            width=12,
         )
         filter_combo.pack(side="left")
         filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_history_filter())
 
-        self._history_status_var = tk.StringVar(value="No log loaded. Load an .xlsx/.csv behavioural log to plot it.")
+        self._history_status_var = tk.StringVar(
+            value="No log loaded. Load an .xlsx/.csv behavioural log to plot it."
+        )
         ttk.Label(frame, textvariable=self._history_status_var).pack(fill="x", pady=(0, 6))
 
         self._figure = Figure(figsize=(10, 6.5), dpi=100)
@@ -152,7 +191,15 @@ class BehavioralDashboard:
 
     # -- queue draining (UI thread only) --------------------------------------------
     def _schedule_queue_drain(self) -> None:
-        self.root.after(120, self._drain_queue)
+        self._drain_after_id = self.root.after(120, self._drain_queue)
+
+    def _cancel_drain(self) -> None:
+        if self._drain_after_id is not None:
+            try:
+                self.root.after_cancel(self._drain_after_id)
+            except Exception:
+                pass
+            self._drain_after_id = None
 
     def _drain_queue(self) -> None:
         try:
@@ -164,24 +211,35 @@ class BehavioralDashboard:
                     self._refresh_stats(payload)
                 elif kind == "status":
                     self._status_var.set(str(payload))
+                elif kind == "stop_live":
+                    self._stop_live_collector()
+                    self._status_var.set(str(payload))
+                    self._refresh_stats()
         except queue.Empty:
             pass
         self._schedule_queue_drain()
 
     def _insert_alert(self, alert: Alert) -> None:
+        detail = alert.reason
+        if alert.contributing_features:
+            detail = f"{detail} [{', '.join(alert.contributing_features)}]"
         self._tree.insert(
             "",
             "end",
             values=(
                 alert.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                 alert.severity,
+                f"{alert.risk_score:.2f}",
                 alert.alert_type,
                 alert.source,
-                alert.reason,
+                detail,
             ),
         )
-        # Keep the newest alert visible.
         children = self._tree.get_children()
+        if len(children) > self._max_tree_rows:
+            for old_item in children[: len(children) - self._max_tree_rows]:
+                self._tree.delete(old_item)
+            children = self._tree.get_children()
         if children:
             self._tree.see(children[-1])
 
@@ -194,7 +252,8 @@ class BehavioralDashboard:
             f"ML windows: {s['ml_alerts']}   "
             f"Both: {s['both_alerts']}   "
             f"Suppressed duplicates: {s['suppressed_duplicates']}   "
-            f"Retrains: {s['retrain_count']}"
+            f"Retrains: {s['retrain_count']}   "
+            f"Dropped UI events: {self._dropped_events}"
         )
 
     # -- demo feed (worker thread -> queue only) --------------------------------------
@@ -203,17 +262,21 @@ class BehavioralDashboard:
             return
         self._stop_live_collector()
         self._stop_event.clear()
-        self._status_var.set("Synthetic demo running (generated feature windows only; no real input is captured).")
+        seed = 7 + self._demo_run_index
+        self._demo_run_index += 1
+        self._status_var.set(
+            "Synthetic demo running (generated feature windows only; no real input is captured)."
+        )
 
         def _run() -> None:
-            rng = np.random.default_rng(7)
+            rng = np.random.default_rng(seed)
             while not self._stop_event.is_set():
                 bot = bool(rng.random() < 0.25)
                 window = synthetic.generate_one_window(rng, bot=bot)
                 alert = self.engine.process_window(window)
                 if alert is not None:
-                    self._queue.put(("alert", alert))
-                self._queue.put(("stats", self.engine.get_summary()))
+                    self._enqueue("alert", alert)
+                self._enqueue("stats", self.engine.get_summary())
                 self._stop_event.wait(0.8)
 
         self._worker = threading.Thread(target=_run, name="bids-demo", daemon=True)
@@ -221,7 +284,11 @@ class BehavioralDashboard:
 
     # -- live feed (opt-in collectors; snapshots taken on the UI thread)---------------
     def start_live(self) -> None:
-        from bids.collectors import LocalBehaviorCollector, PynputUnavailableError, is_pynput_available
+        from bids.collectors import (
+            LocalBehaviorCollector,
+            PynputUnavailableError,
+            is_pynput_available,
+        )
 
         if not is_pynput_available():
             messagebox.showerror(
@@ -235,7 +302,9 @@ class BehavioralDashboard:
         self.stop_feeds()
         try:
             self._collector = LocalBehaviorCollector(
-                on_escape=lambda: self._queue.put(("status", "ESC pressed: live monitoring stopped."))
+                on_escape=lambda: self._enqueue(
+                    "stop_live", "ESC pressed: live monitoring stopped."
+                )
             )
             self._collector.start()
         except PynputUnavailableError as exc:
@@ -315,7 +384,7 @@ class BehavioralDashboard:
 
     def _load_history(self, path: Path) -> None:
         try:
-            df = load_log(path)
+            df = load_log(path, max_file_bytes=self.config.max_log_file_bytes)
         except Exception as exc:
             messagebox.showerror("Could not load log", str(exc))
             return
@@ -347,6 +416,10 @@ class BehavioralDashboard:
         if df.empty:
             ax_timeline.text(0.5, 0.5, "No rows in this range.", ha="center", va="center")
             ax_timeline.set_title("Anomaly timeline")
+            ax_paths.set_title("Cursor straightness & Shannon entropy trends")
+            ax_reasons.set_title("Alert counts by reason")
+            fig.tight_layout()
+            self._canvas.draw_idle()
             return
 
         times = df["timestamp"]
@@ -379,16 +452,18 @@ class BehavioralDashboard:
 
     # -- shutdown ------------------------------------------------------------------------
     def _on_close(self) -> None:
+        self._cancel_drain()
         self.stop_feeds()
         self.root.destroy()
 
 
 def launch_dashboard(
     *,
+    config: BIDSConfig | None = None,
     history_path: str | Path | None = None,
     start_mode: str | None = None,
 ) -> None:
     """Create the Tk root and run the dashboard main loop (blocking)."""
     root = tk.Tk()
-    BehavioralDashboard(root, history_path=history_path, start_mode=start_mode)
+    BehavioralDashboard(root, config=config, history_path=history_path, start_mode=start_mode)
     root.mainloop()
