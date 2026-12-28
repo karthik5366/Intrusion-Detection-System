@@ -110,9 +110,9 @@ Measured with `python benchmarks/run_benchmarks.py` on the same machine:
 | `engine.process_window` ×1000 | `14.237 s` (`70.2 win/s`), `_train_X=1078` | **`9.074 s` (`110.2 win/s`)**, `_train_X=748` |
 | `LogWriter` `.xlsx` 100 rows (incremental flush vs batched) | `4889.8 ms` (`48.90 ms/row`) | `218.2 ms` batched (`2.18 ms/row`, ~22× faster) |
 | `LogWriter` `.csv` 100 incremental flushes | `1661.9 ms` (`16.62 ms/row`) | `1419.5 ms` (`14.20 ms/row`, atomic init + append) |
-| ML recall (120 human + 30 bot eval) | `5/30` (`16.7%`, poisoned baseline) | **`30/30` (`100.0%`, clean baseline)**, FP `6/120` |
+| ML recall (synthetic eval: 120 human + 30 bot) | `5/30` (`16.7%`, poisoned baseline) | **`30/30` (`100.0%`, clean baseline)**, FP `6/120` |
 
-*Note: Remaining time in `process_window ×1000` is dominated by periodic `IsolationForest.fit` retraining inside the loop.*
+*Note: Remaining time in `process_window ×1000` is dominated by periodic `IsolationForest.fit` retraining inside the loop. ML recall above is measured strictly on synthetic windows, not real-world detection accuracy.*
 
 ## Setup
 
@@ -164,7 +164,7 @@ python -m bids --headless-demo --json
 ```
 bids/        config · features · rules · model · logger · collectors
              synthetic · engine · dashboard · __main__ (CLI)
-tests/       pytest suite (106+ tests including negative AST safety checks)
+tests/       pytest suite (125 tests including negative AST safety checks)
 benchmarks/  run_benchmarks.py — reproducible local-only benchmark script
 docs/images/ synthetic-analysis-overview.png — generated from synthetic demo
 samples/     synthetic_demo.xlsx — 100% fake, generated data
