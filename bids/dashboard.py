@@ -11,19 +11,21 @@ on the UI thread.
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 import tkinter as tk
 from datetime import timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 import matplotlib
 
-try:
+with contextlib.suppress(Exception):
     matplotlib.use("TkAgg")
-except Exception:
-    pass
+
+import contextlib
 
 import numpy as np
 import pandas as pd
@@ -78,7 +80,7 @@ class BehavioralDashboard:
         self._max_tree_rows = max(1, int(max_tree_rows))
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
-        self._collector = None
+        self._collector: Any = None
         self._live_after_id: str | None = None
         self._drain_after_id: str | None = None
         self._history_df: pd.DataFrame | None = None
@@ -195,10 +197,8 @@ class BehavioralDashboard:
 
     def _cancel_drain(self) -> None:
         if self._drain_after_id is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.root.after_cancel(self._drain_after_id)
-            except Exception:
-                pass
             self._drain_after_id = None
 
     def _drain_queue(self) -> None:
@@ -301,12 +301,13 @@ class BehavioralDashboard:
             return
         self.stop_feeds()
         try:
-            self._collector = LocalBehaviorCollector(
+            collector = LocalBehaviorCollector(
                 on_escape=lambda: self._enqueue(
                     "stop_live", "ESC pressed: live monitoring stopped."
                 )
             )
-            self._collector.start()
+            collector.start()
+            self._collector = collector
         except PynputUnavailableError as exc:
             messagebox.showerror("Live mode unavailable", str(exc))
             self._collector = None
@@ -329,16 +330,12 @@ class BehavioralDashboard:
 
     def _stop_live_collector(self) -> None:
         if self._live_after_id is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.root.after_cancel(self._live_after_id)
-            except Exception:
-                pass
             self._live_after_id = None
         if self._collector is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._collector.stop()
-            except Exception:
-                pass
             self._collector = None
 
     def stop_feeds(self) -> None:

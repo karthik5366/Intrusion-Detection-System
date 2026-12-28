@@ -17,6 +17,7 @@ installed, starting a collector raises a clear, catchable error.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import statistics
 import threading
@@ -68,16 +69,12 @@ def _require_pynput():
 def _safe_stop_listener(listener, *, timeout: float = 1.0) -> None:
     if listener is None:
         return
-    try:
+    with contextlib.suppress(Exception):
         listener.stop()
-    except Exception:
-        pass
     join_fn = getattr(listener, "join", None)
     if callable(join_fn):
-        try:
+        with contextlib.suppress(Exception):
             join_fn(timeout=timeout)
-        except Exception:
-            pass
 
 
 class KeyboardTimingCollector:
@@ -139,7 +136,7 @@ class KeyboardTimingCollector:
             self._press_times.clear()
             self._backspace_count = 0
             self._modifier_count = 0
-        intervals = [b - a for a, b in zip(times, times[1:]) if b >= a]
+        intervals = [b - a for a, b in zip(times, times[1:], strict=False) if b >= a]
         return {
             "key_intervals": intervals,
             "backspace_count": float(backspaces),
@@ -150,17 +147,18 @@ class KeyboardTimingCollector:
     def start(self) -> None:
         keyboard_mod, _ = _require_pynput()
         self.last_error = None
-        self._listener = keyboard_mod.Listener(
+        listener = keyboard_mod.Listener(
             on_press=self.on_press, on_release=self.on_release
         )
-        self._listener.start()
+        self._listener = listener
+        listener.start()
 
     def stop(self) -> None:
         listener = self._listener
         self._listener = None
         _safe_stop_listener(listener, timeout=1.0)
 
-    def __enter__(self) -> "KeyboardTimingCollector":
+    def __enter__(self) -> KeyboardTimingCollector:
         self.start()
         return self
 
@@ -218,12 +216,12 @@ class MouseMovementCollector:
             self._move_times.clear()
             self._click_times.clear()
             self._click_positions.clear()
-        intervals = [b - a for a, b in zip(move_times, move_times[1:])]
+        intervals = [b - a for a, b in zip(move_times, move_times[1:], strict=False)]
         speeds: list[float] = []
-        for (x1, y1), (x2, y2), dt in zip(points, points[1:], intervals):
+        for (x1, y1), (x2, y2), dt in zip(points, points[1:], intervals, strict=False):
             if dt > 0:
                 speeds.append(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 / dt)
-        click_intervals = [b - a for a, b in zip(click_times, click_times[1:]) if b >= a]
+        click_intervals = [b - a for a, b in zip(click_times, click_times[1:], strict=False) if b >= a]
         return {
             "cursor_points": points,
             "click_positions": click_positions,
@@ -234,17 +232,18 @@ class MouseMovementCollector:
     def start(self) -> None:
         _, mouse_mod = _require_pynput()
         self.last_error = None
-        self._listener = mouse_mod.Listener(
+        listener = mouse_mod.Listener(
             on_move=self.on_move, on_click=self.on_click
         )
-        self._listener.start()
+        self._listener = listener
+        listener.start()
 
     def stop(self) -> None:
         listener = self._listener
         self._listener = None
         _safe_stop_listener(listener, timeout=1.0)
 
-    def __enter__(self) -> "MouseMovementCollector":
+    def __enter__(self) -> MouseMovementCollector:
         self.start()
         return self
 
@@ -311,7 +310,7 @@ class LocalBehaviorCollector:
             mouse_speeds=ms["mouse_speeds"],
         )
 
-    def __enter__(self) -> "LocalBehaviorCollector":
+    def __enter__(self) -> LocalBehaviorCollector:
         self.start()
         return self
 

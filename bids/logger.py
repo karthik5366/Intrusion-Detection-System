@@ -76,7 +76,10 @@ def _reject_extra_columns(frame: pd.DataFrame) -> None:
 
 
 def _normalise_timestamps(series: pd.Series) -> pd.Series:
-    parsed = pd.to_datetime(series, errors="coerce", utc=True)
+    try:
+        parsed = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
+    except ValueError:
+        parsed = pd.to_datetime(series, errors="coerce", utc=True)
     return parsed.dt.tz_convert(None)
 
 
@@ -138,7 +141,7 @@ def _atomic_write_xlsx(df: pd.DataFrame, out: Path) -> None:
     # Write row-by-row with explicit text typing for string columns so
     # spreadsheet applications never evaluate formulas on open.
     for row_idx, row_vals in enumerate(df.itertuples(index=False, name=None), start=2):
-        for col_idx, (col_name, val) in enumerate(zip(LOG_COLUMNS, row_vals), start=1):
+        for col_idx, (col_name, val) in enumerate(zip(LOG_COLUMNS, row_vals, strict=False), start=1):
             if col_name in text_col_set:
                 text = sanitize_formula_text("" if pd.isna(val) else str(val))
                 cell = ws.cell(row=row_idx, column=col_idx, value=text)
@@ -203,10 +206,7 @@ def load_log(
                 f"Log file {src} exceeds maximum allowed size "
                 f"({size} bytes > {max_file_bytes} bytes)."
             )
-    if suffix == ".csv":
-        raw = pd.read_csv(src)
-    else:
-        raw = pd.read_excel(src, engine="openpyxl")
+    raw = pd.read_csv(src) if suffix == ".csv" else pd.read_excel(src, engine="openpyxl")
     return _normalise(raw)
 
 

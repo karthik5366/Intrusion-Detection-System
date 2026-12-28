@@ -182,7 +182,8 @@ class AlertCooldown:
             last = self._last_alert_at.get(alert_type)
             if last is None:
                 return False
-            return (self.clock() - last) < self.cooldown_seconds
+            clock = self.clock or time.monotonic
+            return (clock() - last) < self.cooldown_seconds
 
     def try_acquire(self, alert_type: str) -> bool:
         """Allow and record an alert, or suppress it and count the duplicate.
@@ -191,7 +192,8 @@ class AlertCooldown:
         increments the per-type suppressed counter) during cooldown.
         """
         with self._lock:
-            now = self.clock()
+            clock = self.clock or time.monotonic
+            now = clock()
             last = self._last_alert_at.get(alert_type)
             if last is not None and (now - last) < self.cooldown_seconds:
                 self._suppressed[alert_type] = self._suppressed.get(alert_type, 0) + 1

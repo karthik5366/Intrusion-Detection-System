@@ -196,7 +196,7 @@ class BIDSConfig:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "BIDSConfig":
+    def from_dict(cls, data: dict[str, Any]) -> BIDSConfig:
         """Build a validated ``BIDSConfig`` from a dictionary."""
         if not isinstance(data, dict):
             raise ValueError("Configuration root must be a JSON object.")

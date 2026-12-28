@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
+from sklearn.ensemble._iforest import _average_path_length
 from sklearn.preprocessing import StandardScaler
 
 from bids.config import RETRAIN_INTERVAL_SECONDS, ModelConfig
@@ -98,6 +99,11 @@ class BehavioralAnomalyDetector:
         self._mean: np.ndarray | None = None
         self._scale: np.ndarray | None = None
         self._constant_mask: np.ndarray | None = None
+        # Compiled read-only tree tables for fast single-row inference
+        # (bypasses joblib.Parallel overhead per window).
+        self._compiled_trees: list[tuple[list[int], list[int], list[int], list[float], list[float]]] = []
+        self._inv_denom: float = 0.0
+        self._forest_offset: float = 0.0
 
     @property
     def _train_X(self) -> pd.DataFrame | None:
@@ -147,11 +153,51 @@ class BehavioralAnomalyDetector:
 
     def _cache_scaler_stats(self) -> None:
         mean = np.asarray(self.scaler.mean_, dtype=float)
+        var = np.asarray(self.scaler.var_, dtype=float)
         scale_raw = np.asarray(self.scaler.scale_, dtype=float)
-        self._constant_mask = scale_raw <= 1e-12
+        # StandardScaler replaces zero scale_ with 1.0, so detect constant
+        # columns from var_ (true pre-replacement variance).
+        self._constant_mask = var <= 1e-24
         self._mean = mean
-        # Guard division by zero for constant-variance columns.
-        self._scale = np.where(self._constant_mask, 1.0, scale_raw)
+        self._scale = np.where(self._constant_mask | (scale_raw <= 1e-12), 1.0, scale_raw)
+
+    def _compile_forest_fast_path(self) -> None:
+        """Flatten fitted IsolationForest trees for sub-millisecond 1-row scoring."""
+        f = self.forest
+        c_max = float(_average_path_length([f._max_samples])[0])
+        compiled: list[tuple[list[int], list[int], list[int], list[float], list[float]]] = []
+        for tree, feat_idx in zip(f.estimators_, f.estimators_features_, strict=False):
+            tr = tree.tree_
+            cl = tr.children_left.tolist()
+            cr = tr.children_right.tolist()
+            fe = tr.feature.tolist()
+            th = tr.threshold.tolist()
+            ns = tr.n_node_samples
+            leaf_val = [0.0] * tr.node_count
+            stack = [(0, 0)]
+            while stack:
+                nid, depth = stack.pop()
+                if cl[nid] == -1:
+                    leaf_val[nid] = float(depth) + float(_average_path_length([ns[nid]])[0])
+                else:
+                    stack.append((cl[nid], depth + 1))
+                    stack.append((cr[nid], depth + 1))
+            fi = feat_idx.tolist() if hasattr(feat_idx, "tolist") else list(feat_idx)
+            fe_mapped = [fi[i] if i >= 0 else -1 for i in fe]
+            compiled.append((cl, cr, fe_mapped, th, leaf_val))
+        self._compiled_trees = compiled
+        self._inv_denom = -1.0 / (len(compiled) * c_max) if compiled and c_max > 0 else 0.0
+        self._forest_offset = float(f.offset_)
+
+    def _fast_decision_score(self, scaled_row: np.ndarray) -> float:
+        x32 = scaled_row[0].astype(np.float32, copy=False).tolist()
+        total = 0.0
+        for cl, cr, fe, th, lv in self._compiled_trees:
+            n = 0
+            while cl[n] != -1:
+                n = cl[n] if x32[fe[n]] <= th[n] else cr[n]
+            total += lv[n]
+        return float(-(2.0 ** (total * self._inv_denom)) - self._forest_offset)
 
     def _trim_to_cap(self, arr: np.ndarray) -> np.ndarray:
         cap = self.config.max_train_samples
@@ -160,7 +206,7 @@ class BehavioralAnomalyDetector:
         return arr
 
     # -- fitting --------------------------------------------------------------
-    def fit(self, X) -> "BehavioralAnomalyDetector":
+    def fit(self, X) -> BehavioralAnomalyDetector:
         """Fit scaler + forest on ``X`` and reset retrain bookkeeping."""
         arr = self._to_array(X)
         if len(arr) == 0:
@@ -170,6 +216,7 @@ class BehavioralAnomalyDetector:
             scaled = self.scaler.fit_transform(arr)
             self._cache_scaler_stats()
             self.forest.fit(scaled)
+            self._compile_forest_fast_path()
             self._train_arr = arr
             self._pending_arr = np.empty((0, _N_FEATURES), dtype=float)
             self.is_fitted = True
@@ -188,6 +235,7 @@ class BehavioralAnomalyDetector:
         scaled = self.scaler.fit_transform(combined)
         self._cache_scaler_stats()
         self.forest.fit(scaled)
+        self._compile_forest_fast_path()
         self._train_arr = combined
         self._pending_arr = np.empty((0, _N_FEATURES), dtype=float)
         self.last_fit_time = self._clock()
@@ -268,36 +316,30 @@ class BehavioralAnomalyDetector:
 
     def predict_one(self, features: dict) -> int:
         """Fast single-window prediction: -1 = anomaly, 1 = normal."""
-        row = self._to_row_array(features)
-        with self._lock:
-            if not self.is_fitted:
-                return 1
-            scaled = self._scale_row(row)
-            return int(self.forest.predict(scaled)[0])
+        label, _, _ = self.score_and_predict_one(features)
+        return label
 
     def decision_function_one(self, features: dict) -> float:
         """Fast single-window anomaly score (lower = more anomalous)."""
-        row = self._to_row_array(features)
-        with self._lock:
-            if not self.is_fitted:
-                return 0.0
-            scaled = self._scale_row(row)
-            return float(self.forest.decision_function(scaled)[0])
+        _, score, _ = self.score_and_predict_one(features)
+        return score
 
     def score_and_predict_one(self, features: dict) -> tuple[int, float, float]:
-        """Single locked pass returning ``(label, ml_score, risk_score)``.
+        """Single locked fast-path pass returning ``(label, ml_score, risk_score)``.
 
-        Uses a single ``forest.decision_function`` call and derives the
-        binary label from ``score < 0`` (matching scikit-learn's
-        ``IsolationForest.predict`` contract since ``offset_`` is already
-        subtracted by ``decision_function``).
+        Matches scikit-learn's ``IsolationForest.decision_function`` to
+        machine precision while bypassing per-call ``joblib.Parallel``
+        dispatch overhead.
         """
         row = self._to_row_array(features)
         with self._lock:
             if not self.is_fitted:
                 return 1, 0.0, 0.0
             scaled = self._scale_row(row)
-            score = float(self.forest.decision_function(scaled)[0])
+            if self._compiled_trees:
+                score = self._fast_decision_score(scaled)
+            else:
+                score = float(self.forest.decision_function(scaled)[0])
         label = -1 if score < 0.0 else 1
         return label, score, _sigmoid_risk(score)
 

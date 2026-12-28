@@ -98,7 +98,7 @@ def cursor_path_straightness(points: Sequence[tuple[float, float]]) -> float:
     if len(pts) < 2:
         return 0.0
     total = 0.0
-    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
         total += math.hypot(x2 - x1, y2 - y1)
     if total <= 0.0:
         return 0.0
@@ -125,7 +125,7 @@ def direction_bins(
         deadzone = 0.0
     bins: list[int] = []
     pts = _finite_points(points)
-    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
         dx = x2 - x1
         dy = y2 - y1
         if math.hypot(dx, dy) <= deadzone:

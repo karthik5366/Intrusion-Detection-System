@@ -100,7 +100,7 @@ def generate_synthetic(
             source="synthetic",
         )
         rows.append(row)
-    order = rng.permutation(len(rows)) if rows else []
+    order: list[int] = [int(i) for i in rng.permutation(len(rows))] if rows else []
     shuffled = [rows[i] for i in order]
     for idx, row in enumerate(shuffled):
         row["timestamp"] = start + pd.Timedelta(seconds=step_seconds * idx)

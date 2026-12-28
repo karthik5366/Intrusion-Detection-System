@@ -13,7 +13,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -91,7 +91,7 @@ class BehavioralEngine:
         self._retrains_observed = 0
 
     # -- training -------------------------------------------------------------
-    def fit(self, X) -> "BehavioralEngine":
+    def fit(self, X) -> BehavioralEngine:
         """Train the ML detector on historical feature rows."""
         with self._lock:
             self.model.fit(X)
@@ -111,7 +111,7 @@ class BehavioralEngine:
         are counted. Co-firing rule types are evaluated independently so one
         cooled-down rule does not mask another active rule type.
         """
-        ts = timestamp or datetime.now(timezone.utc).replace(tzinfo=None)
+        ts = timestamp or datetime.now(UTC).replace(tzinfo=None)
         raw_features = features if isinstance(features, dict) else {}
 
         # Preserve raw values for rule non-finite checks so NaN/inf never fail open.
@@ -190,9 +190,16 @@ class BehavioralEngine:
                 ordered = sorted(
                     hits, key=lambda h: SEVERITY_RANK.get(h.severity, 0), reverse=True
                 )
-                emitted_hits = [h for h in ordered if self.cooldown.try_acquire(h.alert_type)]
-                if not emitted_hits:
+                unsuppressed = [
+                    h for h in ordered if not self.cooldown.is_suppressed(h.alert_type)
+                ]
+                if not unsuppressed:
+                    # Record exactly one suppressed duplicate for this window.
+                    self.cooldown.try_acquire(ordered[0].alert_type)
                     return None
+                for h in unsuppressed:
+                    self.cooldown.try_acquire(h.alert_type)
+                emitted_hits = unsuppressed
                 alert_type = emitted_hits[0].alert_type
                 emit_reason = "; ".join(h.reason for h in emitted_hits)
                 emit_severity = max(
@@ -228,10 +235,7 @@ class BehavioralEngine:
 
     def process_batch(self, rows, *, start: datetime | None = None) -> list[Alert]:
         """Process an iterable of feature dicts or a DataFrame of windows."""
-        if isinstance(rows, pd.DataFrame):
-            records = rows.to_dict("records")
-        else:
-            records = list(rows)
+        records = rows.to_dict("records") if isinstance(rows, pd.DataFrame) else list(rows)
         emitted: list[Alert] = []
         base = start
         for idx, rec in enumerate(records):
