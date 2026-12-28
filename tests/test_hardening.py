@@ -93,7 +93,7 @@ def test_engine_handles_inf_and_nan_without_crashing():
 
 
 # -- F-02 / F-04 / F-10: Logger formula injection, formats, UTC, atomic ------
-@pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r"])
+@pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r", "\n"])
 def test_formula_injection_sanitized_in_xlsx_and_csv(tmp_path, prefix):
     payload = f"{prefix}CMD('calc')"
     df = generate_synthetic(n_human=1, n_bot=0, seed=1)
@@ -175,6 +175,18 @@ def test_log_writer_csv_incremental_append_and_atomic_xlsx(tmp_path):
     assert len(load_log(xlsx_path)) == 3
     # No leftover temporary files.
     assert not list(tmp_path.glob(".bids_*.tmp"))
+
+
+def test_log_writer_csv_bounds_memory_without_losing_disk_rows(tmp_path):
+    csv_path = tmp_path / "bounded.csv"
+    writer = LogWriter(csv_path, max_rows_in_memory=5)
+    rows = generate_synthetic(n_human=20, n_bot=0, seed=11).to_dict("records")
+    for row in rows:
+        writer.append(row)
+        writer.flush()
+    assert len(writer) <= 5
+    loaded = load_log(csv_path)
+    assert len(loaded) == 20
 
 
 # -- F-12: Mocked collectors (privacy, alignment, bounded ring, errors) ------
@@ -293,6 +305,45 @@ def test_engine_excludes_anomalous_windows_from_retrain_buffer():
     assert engine.retrain_count == 0
 
 
+def test_engine_exclude_ml_anomalies_blocks_slow_ml_only_poisoning():
+    # Construct a subtle sub-rule-threshold outlier that triggers ML anomaly only.
+    train = generate_synthetic(n_human=80, n_bot=0, seed=17)
+    probe_cfg = BIDSConfig(exclude_ml_anomalies_from_retrain=False)
+    probe = BehavioralEngine(config=probe_cfg, clock=FakeClock())
+    probe.fit(train)
+    subtle = {
+        "cpm": 750.0,  # below 800 rule threshold
+        "backspace_count": 0.0,
+        "modifier_count": 0.0,
+        "interval_mean": 0.08,
+        "interval_std": 0.02,
+        "interval_variance": 0.0004,  # above 1e-4 rule threshold
+        "interval_cv": 0.25,  # above 0.05 rule threshold
+        "cursor_straightness": 0.96,  # below 0.98 rule threshold
+        "shannon_entropy": 0.95,  # above 0.8 rule threshold
+        "mouse_speed_mean": 1200.0,
+        "mouse_speed_std": 5.0,
+        "click_interval_std": 0.005,
+        "interval_count": 20.0,
+        "cursor_point_count": 20.0,
+    }
+    assert evaluate_rules(subtle, probe_cfg.thresholds) == []
+    assert probe.model.predict_one(subtle) == -1
+
+    # Default (False) allows ML-only windows into retrain buffer (user drift).
+    probe.process_window(subtle)
+    assert probe.model.rows_since_fit == 1
+
+    # Opt-in (True) blocks slow ML-only poisoning windows from retrain buffer.
+    strict_cfg = BIDSConfig(exclude_ml_anomalies_from_retrain=True)
+    strict = BehavioralEngine(config=strict_cfg, clock=FakeClock())
+    strict.fit(train)
+    for _ in range(10):
+        strict.process_window(subtle)
+    assert strict.model.rows_since_fit == 0
+    assert strict.retrain_count == 0
+
+
 def test_co_firing_rules_not_hidden_by_first_hit_cooldown():
     clock = FakeClock()
     engine = BehavioralEngine(clock=clock)
@@ -369,6 +420,10 @@ def test_config_retrain_interval_wired_and_validation(tmp_path):
         RuleThresholds(straightness_threshold=1.5)
     with pytest.raises(ValueError):
         ModelConfig(contamination=0.8)
+    with pytest.raises(ValueError, match="exclude_anomalous_from_retrain"):
+        BIDSConfig(exclude_anomalous_from_retrain="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="exclude_ml_anomalies_from_retrain"):
+        BIDSConfig(exclude_ml_anomalies_from_retrain=1)  # type: ignore[arg-type]
 
     cfg_file = tmp_path / "bids.json"
     cfg_file.write_text(json.dumps({"cooldown_seconds": 3.0, "retrain_interval_seconds": 90.0}))

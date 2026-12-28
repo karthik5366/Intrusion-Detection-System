@@ -9,7 +9,7 @@ carrying irrelevant columns) load cleanly with documented defaults.
 
 Security & durability guarantees:
 - Formula-injection defense: string values beginning with ``=``, ``+``,
-  ``-``, ``@``, ``\\t``, or ``\\r`` are neutralized on disk (prefixed
+  ``-``, ``@``, ``\\t``, ``\\r``, or ``\\n`` are neutralized on disk (prefixed
   with ``'`` for CSV, and stored as explicit text cells ``data_type='s'``
   with a leading ``'`` for Excel) without mutating caller DataFrames.
 - Atomic writes: outputs are written to a temporary file in the same
@@ -43,7 +43,8 @@ LOG_COLUMNS: list[str] = (
 
 SUPPORTED_SUFFIXES = frozenset({".xlsx", ".csv"})
 DEFAULT_MAX_LOG_FILE_BYTES = 50 * 1024 * 1024  # 50 MiB
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+DEFAULT_MAX_ROWS_IN_MEMORY = 5000
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _TEXT_COLUMNS = ("reason", "severity", "source")
 
 # Anything outside LOG_COLUMNS (including network-address columns that a
@@ -211,32 +212,58 @@ def load_log(
 
 
 class LogWriter:
-    """Buffered log writer supporting CSV append mode and atomic .xlsx flush."""
+    """Buffered log writer supporting CSV append mode and atomic .xlsx flush.
+
+    For ``.csv`` destinations, already-flushed rows are trimmed to
+    ``max_rows_in_memory`` so incremental streaming keeps RAM bounded even
+    across long-running sessions (all rows remain persisted on disk).
+
+    For ``.xlsx`` destinations, ``openpyxl`` rewrites the full workbook on
+    every flush, so in-memory rows must be retained until flushed; use
+    ``.csv`` for unbounded streaming or batched ``.xlsx`` flushes.
+    """
 
     def __init__(
         self,
         path: str | Path,
         *,
         auto_flush_every: int = 0,
+        max_rows_in_memory: int = DEFAULT_MAX_ROWS_IN_MEMORY,
     ) -> None:
+        if not isinstance(max_rows_in_memory, int) or isinstance(max_rows_in_memory, bool) or max_rows_in_memory <= 0:
+            raise ValueError(
+                f"max_rows_in_memory must be a positive int, got {max_rows_in_memory!r}."
+            )
         self.path = Path(path)
         self._suffix = _validate_suffix(self.path)
         self._auto_flush_every = max(0, int(auto_flush_every))
+        self._max_rows_in_memory = max_rows_in_memory
         self._rows: list[dict] = []
-        self._csv_flushed_count = 0
+        self._pending_count = 0
+        self._csv_header_written = False
 
     def append(self, row: dict) -> None:
         self._rows.append(dict(row))
-        if self._auto_flush_every > 0 and len(self._rows) % self._auto_flush_every == 0:
+        self._pending_count += 1
+        auto_due = self._auto_flush_every > 0 and self._pending_count >= self._auto_flush_every
+        csv_cap_due = (
+            self._suffix == ".csv"
+            and len(self._rows) > self._max_rows_in_memory
+            and self._pending_count >= self._max_rows_in_memory
+        )
+        if auto_due or csv_cap_due:
             self.flush()
 
     def append_many(self, rows) -> None:
         if isinstance(rows, pd.DataFrame):
-            self._rows.extend(rows.to_dict("records"))
+            records = rows.to_dict("records")
         else:
-            for row in rows:
-                self._rows.append(dict(row))
-        if self._auto_flush_every > 0 and len(self._rows) >= self._auto_flush_every:
+            records = [dict(row) for row in rows]
+        self._rows.extend(records)
+        self._pending_count += len(records)
+        auto_due = self._auto_flush_every > 0 and self._pending_count >= self._auto_flush_every
+        csv_cap_due = self._suffix == ".csv" and self._pending_count >= self._max_rows_in_memory
+        if auto_due or csv_cap_due:
             self.flush()
 
     @property
@@ -253,23 +280,31 @@ class LogWriter:
             else _normalise(pd.DataFrame(columns=LOG_COLUMNS))
         )
 
+    def _trim_csv_memory(self) -> None:
+        if len(self._rows) > self._max_rows_in_memory:
+            self._rows = self._rows[-self._max_rows_in_memory :]
+
     def _flush_csv_incremental(self) -> Path:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # First flush or file removed externally: write atomically in full.
-        if self._csv_flushed_count == 0 or not self.path.exists():
+        if not self._csv_header_written or not self.path.exists():
             df = self.to_dataframe()
             _atomic_write_csv(df, self.path)
-            self._csv_flushed_count = len(self._rows)
+            self._csv_header_written = True
+            self._pending_count = 0
+            self._trim_csv_memory()
             return self.path
-        if self._csv_flushed_count >= len(self._rows):
+        if self._pending_count <= 0:
+            self._trim_csv_memory()
             return self.path
-        pending = self._rows[self._csv_flushed_count :]
+        pending = self._rows[-self._pending_count :]
         chunk = _normalise(pd.DataFrame(pending), for_write=True)
         for col in _TEXT_COLUMNS:
             chunk[col] = chunk[col].apply(lambda v: sanitize_formula_text(str(v)))
         with self.path.open("a", encoding="utf-8", newline="") as fh:
             chunk.to_csv(fh, header=False, index=False, quoting=csv.QUOTE_MINIMAL)
-        self._csv_flushed_count = len(self._rows)
+        self._pending_count = 0
+        self._trim_csv_memory()
         return self.path
 
     def flush(self) -> Path:

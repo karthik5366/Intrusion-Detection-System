@@ -76,7 +76,11 @@ class BehavioralEngine:
         )
         self.log_path = Path(log_path) if log_path else None
         self._writer = (
-            LogWriter(self.log_path, auto_flush_every=log_auto_flush_every)
+            LogWriter(
+                self.log_path,
+                auto_flush_every=log_auto_flush_every,
+                max_rows_in_memory=self.config.max_rows_in_memory,
+            )
             if self.log_path
             else None
         )
@@ -88,14 +92,12 @@ class BehavioralEngine:
         self.ml_alert_windows = 0
         self.both_alert_windows = 0
         self.alerts_emitted = 0
-        self._retrains_observed = 0
 
     # -- training -------------------------------------------------------------
     def fit(self, X) -> BehavioralEngine:
         """Train the ML detector on historical feature rows."""
         with self._lock:
             self.model.fit(X)
-            self._retrains_observed = self.model.retrain_count
         return self
 
     fit_initial = fit
@@ -174,11 +176,14 @@ class BehavioralEngine:
                 self._rows.append(row)
             self.samples_processed += 1
 
-            # Prevent rule-flagged anomalies from poisoning the retrain baseline.
-            if not (self.config.exclude_anomalous_from_retrain and rule_alert):
-                retrained = self.model.add_samples(feats)
-                if retrained:
-                    self._retrains_observed = self.model.retrain_count
+            # Prevent rule-flagged (and optionally ML-flagged) anomalies from
+            # poisoning the retrain baseline.
+            skip_retrain = (
+                (self.config.exclude_anomalous_from_retrain and rule_alert)
+                or (self.config.exclude_ml_anomalies_from_retrain and ml_anomaly)
+            )
+            if not skip_retrain:
+                self.model.add_samples(feats)
 
             if not anomaly:
                 return None

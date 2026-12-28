@@ -94,6 +94,11 @@ Each emitted `Alert` includes:
 Initial baselines train on **clean human windows (`n_bot=0`)**, and
 rule-flagged anomalies are excluded from the retraining buffer by default
 (`exclude_anomalous_from_retrain=True`) to prevent baseline poisoning.
+An optional `exclude_ml_anomalies_from_retrain` flag defaults to `False`
+as a deliberate **drift-vs-poisoning tradeoff**: leaving it `False` allows
+the baseline to adapt to legitimate gradual user drift (e.g., faster typing
+or a new mouse), while setting it to `True` blocks slow ML-only poisoning
+attacks at the cost of potentially freezing out genuine habit shifts.
 
 ## Benchmarks (Python 3.14.10, local synthetic suite)
 

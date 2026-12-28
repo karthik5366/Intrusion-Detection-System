@@ -25,8 +25,6 @@ import matplotlib
 with contextlib.suppress(Exception):
     matplotlib.use("TkAgg")
 
-import contextlib
-
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg

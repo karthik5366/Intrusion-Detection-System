@@ -125,6 +125,10 @@ class BIDSConfig:
     retrain_interval_seconds: float | None = None
     # Prevent rule-flagged anomalous windows from poisoning future retrains.
     exclude_anomalous_from_retrain: bool = True
+    # Optional: also exclude ML-only anomalies from retrains. Defaults to False
+    # so legitimate gradual user drift is not frozen out of the baseline;
+    # enable when guarding against slow, sub-rule-threshold poisoning attacks.
+    exclude_ml_anomalies_from_retrain: bool = False
     # Bounded in-memory retention limits.
     max_rows_in_memory: int = 5000
     max_alerts_in_memory: int = 1000
@@ -135,6 +139,16 @@ class BIDSConfig:
     sample_path: Path = Path("samples") / "synthetic_demo.xlsx"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.exclude_anomalous_from_retrain, bool):
+            raise ValueError(
+                "exclude_anomalous_from_retrain must be a bool, "
+                f"got {type(self.exclude_anomalous_from_retrain).__name__}."
+            )
+        if not isinstance(self.exclude_ml_anomalies_from_retrain, bool):
+            raise ValueError(
+                "exclude_ml_anomalies_from_retrain must be a bool, "
+                f"got {type(self.exclude_ml_anomalies_from_retrain).__name__}."
+            )
         _check_positive_finite("cooldown_seconds", self.cooldown_seconds, allow_zero=True)
         _check_positive_int("max_rows_in_memory", self.max_rows_in_memory)
         _check_positive_int("max_alerts_in_memory", self.max_alerts_in_memory)
@@ -188,6 +202,7 @@ class BIDSConfig:
             "cooldown_seconds": self.cooldown_seconds,
             "retrain_interval_seconds": self.retrain_interval_seconds,
             "exclude_anomalous_from_retrain": self.exclude_anomalous_from_retrain,
+            "exclude_ml_anomalies_from_retrain": self.exclude_ml_anomalies_from_retrain,
             "max_rows_in_memory": self.max_rows_in_memory,
             "max_alerts_in_memory": self.max_alerts_in_memory,
             "max_log_file_bytes": self.max_log_file_bytes,
@@ -206,6 +221,7 @@ class BIDSConfig:
             "cooldown_seconds",
             "retrain_interval_seconds",
             "exclude_anomalous_from_retrain",
+            "exclude_ml_anomalies_from_retrain",
             "max_rows_in_memory",
             "max_alerts_in_memory",
             "max_log_file_bytes",

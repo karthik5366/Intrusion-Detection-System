@@ -28,13 +28,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
-from sklearn.ensemble._iforest import _average_path_length
 from sklearn.preprocessing import StandardScaler
 
 from bids.config import RETRAIN_INTERVAL_SECONDS, ModelConfig
 from bids.features import FEATURE_COLUMNS
 
 _N_FEATURES = len(FEATURE_COLUMNS)
+
+
+def _average_path_length(n: float) -> float:
+    """Exact average path length c(n) of an unsuccessful BST search."""
+    if n <= 1.0:
+        return 0.0
+    if n == 2.0:
+        return 1.0
+    return 2.0 * (math.log(n - 1.0) + float(np.euler_gamma)) - 2.0 * (n - 1.0) / n
 
 
 def _safe_float(value: object) -> float:
@@ -164,7 +172,7 @@ class BehavioralAnomalyDetector:
     def _compile_forest_fast_path(self) -> None:
         """Flatten fitted IsolationForest trees for sub-millisecond 1-row scoring."""
         f = self.forest
-        c_max = float(_average_path_length([f._max_samples])[0])
+        c_max = _average_path_length(float(f.max_samples_))
         compiled: list[tuple[list[int], list[int], list[int], list[float], list[float]]] = []
         for tree, feat_idx in zip(f.estimators_, f.estimators_features_, strict=False):
             tr = tree.tree_
@@ -178,7 +186,7 @@ class BehavioralAnomalyDetector:
             while stack:
                 nid, depth = stack.pop()
                 if cl[nid] == -1:
-                    leaf_val[nid] = float(depth) + float(_average_path_length([ns[nid]])[0])
+                    leaf_val[nid] = float(depth) + _average_path_length(float(ns[nid]))
                 else:
                     stack.append((cl[nid], depth + 1))
                     stack.append((cr[nid], depth + 1))
