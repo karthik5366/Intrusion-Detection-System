@@ -7,11 +7,14 @@ count guards in ``RuleThresholds`` so idle machines do not alert.
 
 from __future__ import annotations
 
+import math
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from bids.config import DEFAULT_COOLDOWN_SECONDS, RuleThresholds
+from bids.features import FEATURE_COLUMNS
 
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2}
 
@@ -25,11 +28,34 @@ class RuleHit:
     severity: str = "medium"
 
 
-def _f(features: dict, key: str) -> float:
+def _finite_float(value: object, default: float = 0.0) -> float:
+    """Convert ``value`` to a finite float, returning ``default`` if invalid."""
+    if value is None:
+        return default
     try:
-        return float(features.get(key, 0.0) or 0.0)
+        num = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return 0.0
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _f(features: dict, key: str) -> float:
+    return _finite_float(features.get(key, 0.0), 0.0)
+
+
+def _find_nonfinite_keys(features: dict) -> list[str]:
+    bad: list[str] = []
+    for key in (*FEATURE_COLUMNS, "interval_count", "cursor_point_count"):
+        if key not in features or features[key] is None:
+            continue
+        try:
+            num = float(features[key])
+        except (TypeError, ValueError):
+            bad.append(key)
+            continue
+        if not math.isfinite(num):
+            bad.append(key)
+    return bad
 
 
 def evaluate_rules(
@@ -39,11 +65,25 @@ def evaluate_rules(
     t = thresholds or RuleThresholds()
     hits: list[RuleHit] = []
 
+    nonfinite = _find_nonfinite_keys(features)
+    if nonfinite:
+        cols = ", ".join(nonfinite[:4])
+        hits.append(
+            RuleHit(
+                alert_type="non_finite_feature",
+                reason=f"Non-finite or invalid feature value(s): {cols}",
+                severity="high",
+            )
+        )
+
+    has_interval_count = "interval_count" in features and features["interval_count"] is not None
     interval_count = _f(features, "interval_count")
     cursor_count = _f(features, "cursor_point_count")
     cpm = _f(features, "cpm")
 
-    if cpm > t.high_cpm_threshold:
+    if cpm > t.high_cpm_threshold and (
+        not has_interval_count or interval_count >= t.min_interval_count
+    ):
         hits.append(
             RuleHit(
                 alert_type="high_cpm",
@@ -103,27 +143,47 @@ def evaluate_rules(
 
 @dataclass
 class AlertCooldown:
-    """Per-alert-type suppression window with an injectable clock.
+    """Thread-safe per-alert-type suppression window with an injectable clock.
 
     ``clock`` is a zero-argument callable returning seconds (monotonic by
     default). Tests inject a fake clock to control expiry precisely.
+    Expired entries are pruned automatically on ``try_acquire``.
     """
 
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS
     clock: Callable[[], float] | None = field(default=time.monotonic)
     _last_alert_at: dict[str, float] = field(default_factory=dict, repr=False)
     _suppressed: dict[str, int] = field(default_factory=dict, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.cooldown_seconds) or self.cooldown_seconds < 0:
+            raise ValueError(
+                f"cooldown_seconds must be finite and >= 0, got {self.cooldown_seconds!r}."
+            )
         if self.clock is None:
             self.clock = time.monotonic
 
+    def _prune_expired(self, now: float) -> None:
+        if self.cooldown_seconds <= 0:
+            self._last_alert_at.clear()
+            return
+        expired = [
+            key
+            for key, last in self._last_alert_at.items()
+            if (now - last) >= self.cooldown_seconds
+        ]
+        for key in expired:
+            del self._last_alert_at[key]
+
     def is_suppressed(self, alert_type: str) -> bool:
         """True if ``alert_type`` fired within the cooldown window."""
-        last = self._last_alert_at.get(alert_type)
-        if last is None:
-            return False
-        return (self.clock() - last) < self.cooldown_seconds
+        with self._lock:
+            last = self._last_alert_at.get(alert_type)
+            if last is None:
+                return False
+            clock = self.clock or time.monotonic
+            return (clock() - last) < self.cooldown_seconds
 
     def try_acquire(self, alert_type: str) -> bool:
         """Allow and record an alert, or suppress it and count the duplicate.
@@ -131,11 +191,16 @@ class AlertCooldown:
         Returns True when the alert may be emitted. Returns False (and
         increments the per-type suppressed counter) during cooldown.
         """
-        if self.is_suppressed(alert_type):
-            self._suppressed[alert_type] = self._suppressed.get(alert_type, 0) + 1
-            return False
-        self._last_alert_at[alert_type] = self.clock()
-        return True
+        with self._lock:
+            clock = self.clock or time.monotonic
+            now = clock()
+            last = self._last_alert_at.get(alert_type)
+            if last is not None and (now - last) < self.cooldown_seconds:
+                self._suppressed[alert_type] = self._suppressed.get(alert_type, 0) + 1
+                return False
+            self._prune_expired(now)
+            self._last_alert_at[alert_type] = now
+            return True
 
     # Readable alias used by the engine.
     def check_and_record(self, alert_type: str) -> bool:
@@ -143,15 +208,19 @@ class AlertCooldown:
 
     @property
     def suppressed_counts(self) -> dict[str, int]:
-        return dict(self._suppressed)
+        with self._lock:
+            return dict(self._suppressed)
 
     @property
     def total_suppressed(self) -> int:
-        return sum(self._suppressed.values())
+        with self._lock:
+            return sum(self._suppressed.values())
 
     def suppressed_count(self, alert_type: str) -> int:
-        return self._suppressed.get(alert_type, 0)
+        with self._lock:
+            return self._suppressed.get(alert_type, 0)
 
     def reset(self) -> None:
-        self._last_alert_at.clear()
-        self._suppressed.clear()
+        with self._lock:
+            self._last_alert_at.clear()
+            self._suppressed.clear()

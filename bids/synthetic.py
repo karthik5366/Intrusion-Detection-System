@@ -35,8 +35,8 @@ def _human_window(rng: np.random.Generator) -> dict:
         "interval_cv": float(interval_std / interval_mean),
         "cursor_straightness": float(rng.uniform(0.55, 0.85)),
         "shannon_entropy": float(rng.uniform(1.5, 2.6)),
-        "mouse_speed_mean": float(rng.normal(350.0, 80.0)),
-        "mouse_speed_std": float(rng.normal(140.0, 40.0)),
+        "mouse_speed_mean": float(max(0.0, rng.normal(350.0, 80.0))),
+        "mouse_speed_std": float(max(0.0, rng.normal(140.0, 40.0))),
         "click_interval_std": float(rng.uniform(0.25, 0.8)),
         "interval_count": float(rng.integers(40, 90)),
         "cursor_point_count": float(rng.integers(20, 55)),
@@ -57,7 +57,7 @@ def _bot_window(rng: np.random.Generator) -> dict:
         "interval_cv": float(interval_std / interval_mean),
         "cursor_straightness": float(rng.uniform(0.99, 1.0)),
         "shannon_entropy": float(rng.uniform(0.0, 0.3)),
-        "mouse_speed_mean": float(rng.normal(450.0, 60.0)),
+        "mouse_speed_mean": float(max(0.0, rng.normal(450.0, 60.0))),
         "mouse_speed_std": float(rng.uniform(1.0, 12.0)),
         "click_interval_std": float(rng.uniform(0.001, 0.02)),
         "interval_count": float(rng.integers(60, 130)),
@@ -100,7 +100,7 @@ def generate_synthetic(
             source="synthetic",
         )
         rows.append(row)
-    order = rng.permutation(len(rows)) if rows else []
+    order: list[int] = [int(i) for i in rng.permutation(len(rows))] if rows else []
     shuffled = [rows[i] for i in order]
     for idx, row in enumerate(shuffled):
         row["timestamp"] = start + pd.Timedelta(seconds=step_seconds * idx)
