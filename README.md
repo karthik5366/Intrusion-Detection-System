@@ -100,19 +100,21 @@ the baseline to adapt to legitimate gradual user drift (e.g., faster typing
 or a new mouse), while setting it to `True` blocks slow ML-only poisoning
 attacks at the cost of potentially freezing out genuine habit shifts.
 
-## Benchmarks (Python 3.14.10, local synthetic suite)
+## Benchmarks (Python 3.14.10, idle-CPU synthetic suite)
 
-Measured with `python benchmarks/run_benchmarks.py` on the same machine:
+Independently reproduced side-by-side against a detached `main` (`0ca74cd`) worktree on AMD Ryzen 5 5600H / 15.3 GB RAM / Windows 11 Pro using `benchmarks/run_benchmarks.py` and the same `.venv` interpreter:
 
-| Benchmark | Before (`main` @ `0ca74cd`) | After (`upgrade/principal-hardening`) |
-| --- | --- | --- |
-| `model.predict_one` ×200 avg | `9.631 ms/call` | **`0.074 ms/call`** (~130× faster; exact to `<1e-12`) |
-| `engine.process_window` ×1000 | `14.237 s` (`70.2 win/s`), `_train_X=1078` | **`9.074 s` (`110.2 win/s`)**, `_train_X=748` |
-| `LogWriter` `.xlsx` 100 rows (incremental flush vs batched) | `4889.8 ms` (`48.90 ms/row`) | `218.2 ms` batched (`2.18 ms/row`, ~22× faster) |
-| `LogWriter` `.csv` 100 incremental flushes | `1661.9 ms` (`16.62 ms/row`) | `1419.5 ms` (`14.20 ms/row`, atomic init + append) |
-| ML recall (synthetic eval: 120 human + 30 bot) | `5/30` (`16.7%`, poisoned baseline) | **`30/30` (`100.0%`, clean baseline)**, FP `6/120` |
+| Benchmark | `main` (`0ca74cd`) | `upgrade` (`e30e4e5`) | Same-Mode Comparison |
+| --- | --- | --- | --- |
+| `model.predict_one` ×200 (150-row mixed fit) | `11.566 ms/call` | **`0.119 ms/call`** | **97.2× faster** (exact to `<1e-12`) |
+| `model.predict_one` ×200 (120-row clean fit) | `12.803 ms/call` | **`0.107 ms/call`** | **119.7× faster** |
+| `engine.process_window` ×1000 | `16.651 s` (`60.1 win/s`), `_train_X=1078` | **`2.113 s` (`473.3 win/s`)**, `_train_X=748` | **7.88× faster**, `-330` rows |
+| `LogWriter` `.xlsx` 100 rows (incremental flush) | `6,148.3 ms` (`61.48 ms/row`) | **`4,832.9 ms` (`48.33 ms/row`)** | **1.27× faster** |
+| `LogWriter` `.xlsx` 100 rows (batched single flush) | `113.9 ms` (`1.14 ms/row`) | **`50.4 ms` (`0.50 ms/row`)** | **2.26× faster** (`95.9×` vs incremental) |
+| `LogWriter` `.csv` 100 rows (incremental flush) | `1,758.6 ms` (`17.59 ms/row`) | **`800.9 ms` (`8.01 ms/row`)** | **2.20× faster** |
+| Synthetic ML recall (120 human + 30 bot, seeds `42/123/2026`) | Mixed-fit: `4–5/30` (`13.3–16.7%`, `FP 3–4/120`)<br>Clean-fit: `30/30` (`100.0%`, `FP 6–9/120`) | Mixed-fit: `4–5/30` (`13.3–16.7%`, `FP 3–4/120`)<br>Clean-fit: `30/30` (`100.0%`, `FP 6–9/120`) | Recall gain comes from **clean-baseline training hygiene**, not an Isolation Forest change |
 
-*Note: Remaining time in `process_window ×1000` is dominated by periodic `IsolationForest.fit` retraining inside the loop. ML recall above is measured strictly on synthetic windows, not real-world detection accuracy.*
+*Notes: Remaining time in `process_window ×1000` is dominated by periodic `IsolationForest.fit` retraining inside the loop, and timings vary with CPU load (earlier loaded run: `9.074 s` / `0.074 ms`). Synthetic ML recall uses separable generated distributions and does **not** represent real-world human/bot detection accuracy.*
 
 ## Setup
 
