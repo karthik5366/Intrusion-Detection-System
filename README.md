@@ -21,7 +21,7 @@ no capability to inject input. It only *observes* (in opt-in live mode) or
   address/port columns — only behavioural features, the verdict (`anomaly`),
   `reason`, `severity`, and `source` (`rule` / `ml` / `both`).
 - **Formula-injection defense & atomic writes.** String values starting with
-  `=`, `+`, `-`, `@`, `\t`, or `\r` are neutralized on disk (`'` prefix for
+  `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n` are neutralized on disk (`'` prefix for
   CSV; explicit text cell `data_type='s'` and `@` number format for `.xlsx`).
   Writes use a same-directory temp file + `os.replace()`.
 - **Strict format & size guards.** Only `.xlsx` and `.csv` are accepted
@@ -102,7 +102,7 @@ attacks at the cost of potentially freezing out genuine habit shifts.
 
 ## Benchmarks (Python 3.14.10, idle-CPU synthetic suite)
 
-Independently reproduced side-by-side against a detached `main` (`0ca74cd`) worktree on AMD Ryzen 5 5600H / 15.3 GB RAM / Windows 11 Pro using `benchmarks/run_benchmarks.py` and the same `.venv` interpreter:
+Independently reproduced side-by-side against a detached `main` (`0ca74cd`) worktree on AMD Ryzen 5 5600H / 15.3 GB RAM / Windows 11 Pro using the same `.venv` interpreter (`benchmarks/run_benchmarks.py` covers the 120-row clean `predict_one` and `seed=123` eval; extra 150-row mixed and `seed=42/2026` rows were measured with the same harness):
 
 | Benchmark | `main` (`0ca74cd`) | `upgrade` (`e30e4e5`) | Same-Mode Comparison |
 | --- | --- | --- | --- |
